@@ -1,0 +1,577 @@
+use anyhow::{Context, Result};
+use chrono::Local;
+use crossterm::{
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
+    Frame, Terminal,
+};
+use reqwest::Client;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::time;
+
+// ── Data structures ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+struct SlotState {
+    id: i32,
+    #[serde(rename = "is_processing")]
+    is_processing: bool,
+    #[serde(rename = "n_ctx")]
+    n_ctx: i64,
+    #[serde(rename = "n_prompt_tokens")]
+    n_prompt_tokens: i64,
+    #[serde(rename = "n_prompt_tokens_processed")]
+    n_prompt_tokens_processed: i64,
+    #[serde(rename = "n_prompt_tokens_cache")]
+    n_prompt_tokens_cache: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ModelProcess {
+    name: String,
+    pid: u32,
+    port: u16,
+    slots: Vec<SlotState>,
+    // Tokens accumulated since this process started (resets on restart)
+    proc_prompt_tokens: u64,
+    proc_completion_tokens: u64,
+    // Tokens accumulated across ALL process instances (survives restarts)
+    session_prompt_tokens: u64,
+    session_completion_tokens: u64,
+    prev_slot_prompt: u64,
+    prev_slot_processed: u64,
+    prompt_rate: f64,
+    completion_rate: f64,
+    any_active: bool,
+    last_seen: Instant,
+    uptime: Duration,
+}
+
+#[derive(Debug, Clone)]
+struct AppState {
+    models: Vec<ModelProcess>,
+    session_prompt_total: u64,   // across all models since app started
+    session_completion_total: u64,
+    errors: Vec<String>,
+    last_update: Instant,
+    polls_completed: u32,
+    app_started: Instant,
+}
+
+// ── Process discovery ────────────────────────────────────────────────
+
+fn discover_processes() -> Result<Vec<(u16, String, u32, String)>> {
+    let output = std::process::Command::new("ps")
+        .args(["aux"])
+        .output()
+        .context("Failed to run ps aux")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results: Vec<(u16, String, u32, String)> = Vec::new();
+
+    for line in stdout.lines() {
+        if !line.contains("llama-server") || !line.contains("--model") {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let pid: u32 = fields[1].parse().unwrap_or(0);
+        if pid == 0 {
+            continue;
+        }
+
+        let port = extract_flag(line, "port").and_then(|s| s.parse::<u16>().ok());
+        let model_path = extract_flag(line, "model");
+        let api_key = extract_flag(line, "api-key").unwrap_or("").to_string();
+
+        if let (Some(port), Some(model_path)) = (port, model_path) {
+            let name = std::path::Path::new(model_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+
+            if name.contains("mmproj") || name.contains("jinja") {
+                continue;
+            }
+
+            let clean_name = name
+                .replace("Huihui-Qwen3.5-0.8B-abliterated", "huihui-0.8b")
+                .replace("Qwen3-0.6B-abliterated-q8_0", "qwen3-0.6b")
+                .replace("LFM2.5-1.2B-Instruct-Uncensored-Q8_0", "lfm2.5-1.2b")
+                .replace("LFM2-12B-A1B-SpeedDemon-The-Deckard-II-HERETIC-Uncensored.i1-Q4_K_S", "lfm12b-speeddemon")
+                .replace('_', "-")
+                .to_lowercase();
+
+            results.push((port, clean_name, pid, api_key));
+        }
+    }
+
+    results.sort_by_key(|r| r.0);
+    results.dedup_by_key(|r| r.0);
+    Ok(results)
+}
+
+fn extract_flag<'a>(line: &'a str, flag: &str) -> Option<&'a str> {
+    let pattern = format!("--{} ", flag);
+    let idx = line.find(&pattern)?;
+    let start = idx + pattern.len();
+    let rest = &line[start..];
+    let end = rest.find(' ').unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+// ── HTTP polling ─────────────────────────────────────────────────────
+
+async fn poll_slots(client: &Client, port: u16, api_key: &str) -> Result<Vec<SlotState>> {
+    let url = format!("http://127.0.0.1:{}/slots", port);
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .context("Slots request failed")?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("HTTP {}", resp.status());
+    }
+
+    let slots: Vec<SlotState> = resp.json().await.context("Parse slots failed")?;
+    Ok(slots)
+}
+
+// ── TUI ──────────────────────────────────────────────────────────────
+
+fn render(frame: &mut Frame, state: &AppState) {
+    let area = frame.area();
+    let elapsed = state.app_started.elapsed();
+    let elapsed_str = fmt_duration(elapsed);
+
+    // ── Header ──
+    let header_text = Line::from(vec![
+        Span::styled(" LM Studio Monitor ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(" │ "),
+        Span::styled(
+            format!("{} models", state.models.len()),
+            Style::default().fg(Color::White),
+        ),
+        Span::raw(" │ "),
+        Span::styled(
+            format!("∑p:{}", fmt_count(state.session_prompt_total)),
+            Style::default().fg(Color::Yellow),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("∑c:{}", fmt_count(state.session_completion_total)),
+            Style::default().fg(Color::Magenta),
+        ),
+        Span::raw(" │ "),
+        Span::styled(elapsed_str, Style::default().fg(Color::DarkGray)),
+        Span::raw(" │ "),
+        Span::styled(
+            format!("polls:{}", state.polls_completed),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::raw(" │ "),
+        Span::styled(
+            Local::now().format("%H:%M:%S").to_string(),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+
+    let header = Paragraph::new(header_text)
+        .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan)))
+        .alignment(Alignment::Left);
+
+    let has_errors = !state.errors.is_empty();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(if has_errors { 5 } else { 3 }),
+        ])
+        .split(area);
+
+    frame.render_widget(header, chunks[0]);
+
+    // ── Body ──
+    let body = chunks[1];
+    if state.models.is_empty() {
+        let msg = if state.polls_completed == 0 {
+            " 🔍 Scanning for llama-server processes..."
+        } else {
+            " ⏳ No models found — waiting..."
+        };
+        let p = Paragraph::new(Line::from(Span::styled(msg, Style::default().fg(Color::White))))
+            .block(Block::default().borders(Borders::ALL))
+            .alignment(Alignment::Center);
+        frame.render_widget(p, body);
+        return;
+    }
+
+    // Render model cards vertically
+    let mut y = body.y;
+    for model in &state.models {
+        let card_height: u16 = if model.slots.is_empty() { 5 } else { 4 + model.slots.len() as u16 * 2 };
+        if y + card_height > body.y + body.height {
+            break;
+        }
+        let card_area = Rect::new(body.x, y, body.width, card_height);
+        render_model_card(frame, card_area, model);
+        y += card_height + 1;
+    }
+
+    // ── Footer ──
+    let footer_text = Line::from(Span::styled(
+        format!(" [q] quit  │  session: {}p {}c", fmt_count(state.session_prompt_total), fmt_count(state.session_completion_total)),
+        Style::default().fg(Color::DarkGray),
+    ));
+    let footer = Paragraph::new(footer_text)
+        .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan)));
+    frame.render_widget(footer, chunks[2]);
+
+    // ── Error bar (overlays footer when errors exist) ──
+    if !state.errors.is_empty() {
+        let lines: Vec<Line> = state.errors.iter().rev().take(2).map(|e| {
+            Line::from(Span::styled(format!(" ⚠ {}", e), Style::default().fg(Color::Yellow)))
+        }).collect();
+        let err_par = Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Yellow)))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(err_par, chunks[2]);
+    }
+}
+
+fn render_model_card(frame: &mut Frame, area: Rect, model: &ModelProcess) {
+    let active = model.any_active;
+    let status_color = if active { Color::Green } else { Color::DarkGray };
+    let status_text = if active { "● ACTIVE" } else { "○ IDLE" };
+
+    // Title: model name + status
+    let title = Line::from(vec![
+        Span::styled(&model.name, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::raw("  "),
+        Span::styled(status_text, Style::default().fg(status_color)),
+    ]);
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if active { Color::Green } else { Color::DarkGray }));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut rows_y = inner.y;
+    let row_w = inner.width;
+
+    // ── Row 1: Meta line ──
+    let uptime_str = fmt_duration(model.uptime);
+    let meta = Line::from(vec![
+        Span::raw(format!(" PID:{} ", model.pid)),
+        Span::styled("│", Style::default().fg(Color::DarkGray)),
+        Span::raw(format!(" port:{} ", model.port)),
+        Span::styled("│", Style::default().fg(Color::DarkGray)),
+        Span::raw(format!(" up:{} ", uptime_str)),
+    ]);
+    frame.render_widget(Paragraph::new(meta), Rect::new(inner.x, rows_y, row_w, 1));
+    rows_y += 1;
+
+    // ── Row 2: Token stats ──
+    let session_total = model.session_prompt_tokens + model.session_completion_tokens;
+    let stats = Line::from(vec![
+        Span::styled(format!("⬇ {} ", fmt_count(model.session_prompt_tokens)), Style::default().fg(Color::Yellow)),
+        Span::styled(format!("({:.1} t/s)", model.prompt_rate), Style::default().fg(Color::DarkGray)),
+        Span::raw("  "),
+        Span::styled(format!("⬆ {} ", fmt_count(model.session_completion_tokens)), Style::default().fg(Color::Magenta)),
+        Span::styled(format!("({:.1} t/s)", model.completion_rate), Style::default().fg(Color::DarkGray)),
+        Span::raw("  "),
+        Span::styled("│", Style::default().fg(Color::DarkGray)),
+        Span::raw(" "),
+        Span::styled(format!("∑{}", fmt_count(session_total)), Style::default().fg(Color::Cyan)),
+    ]);
+    frame.render_widget(Paragraph::new(stats), Rect::new(inner.x, rows_y, row_w, 1));
+    rows_y += 1;
+
+    // ── Slot rows ──
+    for slot in &model.slots {
+        let ctx_pct = if slot.n_ctx > 0 {
+            ((slot.n_prompt_tokens as f64 / slot.n_ctx as f64) * 100.0).clamp(0.0, 100.0) as f64
+        } else {
+            0.0
+        };
+
+        let slot_color = if slot.is_processing { Color::Green } else { Color::DarkGray };
+        let slot_label = if slot.is_processing { "●" } else { "○" };
+
+        // Text-based progress bar: 10 chars wide
+        let bar_width = 10usize;
+        let filled = ((ctx_pct / 100.0) * bar_width as f64).round() as usize;
+        let empty = bar_width.saturating_sub(filled);
+        let bar: String = std::iter::repeat('█').take(filled)
+            .chain(std::iter::repeat('░').take(empty))
+            .collect();
+
+        let line = Line::from(vec![
+            Span::styled(format!(" #{} ", slot.id), Style::default().fg(slot_color)),
+            Span::styled(bar, Style::default().fg(slot_color)),
+            Span::styled(format!(" {:3}% ", ctx_pct as u8), Style::default().fg(Color::White)),
+            Span::styled(slot_label, Style::default().fg(slot_color)),
+            Span::styled(
+                format!(" ctx:{}", fmt_count(slot.n_ctx as u64)),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), Rect::new(inner.x, rows_y, row_w, 1));
+        rows_y += 1;
+    }
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────
+
+fn fmt_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        format!("{}", n)
+    }
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs > 86400 {
+        format!("{}d{}h", secs / 86400, (secs % 86400) / 3600)
+    } else if secs > 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs > 60 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+// ── App ──────────────────────────────────────────────────────────────
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Setup terminal
+    enable_raw_mode()?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    let now = Instant::now();
+    let state = Arc::new(Mutex::new(AppState {
+        models: Vec::new(),
+        session_prompt_total: 0,
+        session_completion_total: 0,
+        errors: Vec::new(),
+        last_update: now,
+        polls_completed: 0,
+        app_started: now,
+    }));
+
+    let state_clone = state.clone();
+    let client_clone = client.clone();
+
+    // ── Polling task ──
+    let poll_handle = tokio::spawn(async move {
+        let mut interval = time::interval(Duration::from_secs(2));
+        interval.tick().await; // first tick quickly
+
+        // Track session tokens per model NAME (survives process restarts)
+        let mut session_tokens: HashMap<String, (u64, u64)> = HashMap::new();
+
+        loop {
+            interval.tick().await;
+            let now = Instant::now();
+
+            let processes = match discover_processes() {
+                Ok(p) => p,
+                Err(e) => {
+                    let mut s = state_clone.lock().unwrap();
+                    s.errors.push(format!("Discovery: {}", e));
+                    if s.errors.len() > 10 { s.errors.remove(0); }
+                    continue;
+                }
+            };
+
+            let mut new_models: Vec<ModelProcess> = Vec::new();
+            let mut total_prompt = 0u64;
+            let mut total_completion = 0u64;
+
+            for (port, name, pid, api_key) in &processes {
+                if api_key.is_empty() {
+                    continue;
+                }
+
+                let slots = match poll_slots(&client_clone, *port, api_key).await {
+                    Ok(s) => s,
+                    Err(_) => Vec::new(),
+                };
+
+                let any_active = slots.iter().any(|s| s.is_processing);
+
+                // Get previous process state (by port)
+                let prev_proc = {
+                    let s = state_clone.lock().unwrap();
+                    s.models.iter().find(|m| m.port == *port).cloned()
+                };
+
+                let curr_prompt_sum: u64 = slots.iter().map(|s| s.n_prompt_tokens as u64).sum();
+                let curr_processed_sum: u64 = slots.iter().map(|s| s.n_prompt_tokens_processed as u64).sum();
+
+                // Session tokens: carry forward from previous session or initialize
+                let (session_prompt, session_completion) = {
+                    let entry = session_tokens.entry(name.clone()).or_insert((0u64, 0u64));
+                    (entry.0, entry.1)
+                };
+
+                let (proc_prompt, proc_completion, prompt_rate, completion_rate, uptime,
+                     new_session_prompt, new_session_completion) =
+                    if let Some(p) = prev_proc {
+                        // This is the same process (same port) — compute delta
+                        let p_delta = if curr_prompt_sum >= p.prev_slot_prompt {
+                            curr_prompt_sum - p.prev_slot_prompt
+                        } else {
+                            curr_prompt_sum
+                        };
+                        let c_delta = if curr_processed_sum >= p.prev_slot_processed {
+                            curr_processed_sum - p.prev_slot_processed
+                        } else {
+                            0
+                        };
+
+                        let pp = p.proc_prompt_tokens + p_delta;
+                        let pc = p.proc_completion_tokens + c_delta;
+                        let sp = session_prompt + p_delta;
+                        let sc = session_completion + c_delta;
+
+                        let elapsed = now.duration_since(p.last_seen).as_secs_f64().max(0.1);
+                        let pr = p_delta as f64 / elapsed;
+                        let cr = c_delta as f64 / elapsed;
+
+                        let up = if p.uptime > Duration::ZERO {
+                            p.uptime + now.duration_since(p.last_seen)
+                        } else {
+                            Duration::ZERO
+                        };
+
+                        total_prompt += sp;
+                        total_completion += sc;
+                        (pp, pc, pr, cr, up, sp, sc)
+                    } else {
+                        // New process (or restarted on different port)
+                        total_prompt += session_prompt + curr_prompt_sum;
+                        total_completion += session_completion;
+                        (curr_prompt_sum, 0u64, 0.0, 0.0, Duration::ZERO,
+                         session_prompt, session_completion)
+                    };
+
+                // Update session tokens for this model name
+                if let Some(entry) = session_tokens.get_mut(name) {
+                    entry.0 = new_session_prompt;
+                    entry.1 = new_session_completion;
+                }
+
+                new_models.push(ModelProcess {
+                    name: name.clone(),
+                    pid: *pid,
+                    port: *port,
+                    slots,
+                    proc_prompt_tokens: proc_prompt,
+                    proc_completion_tokens: proc_completion,
+                    session_prompt_tokens: new_session_prompt,
+                    session_completion_tokens: new_session_completion,
+                    prev_slot_prompt: curr_prompt_sum,
+                    prev_slot_processed: curr_processed_sum,
+                    prompt_rate,
+                    completion_rate,
+                    any_active,
+                    last_seen: now,
+                    uptime,
+                });
+            }
+
+            // Update global state
+            {
+                let mut s = state_clone.lock().unwrap();
+                s.models = new_models;
+                s.session_prompt_total = total_prompt;
+                s.session_completion_total = total_completion;
+                s.last_update = now;
+                s.polls_completed += 1;
+            }
+        }
+    });
+
+    // ── Event loop ──
+    let res = run_tui(&mut terminal, state.clone()).await;
+
+    // Cleanup
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    terminal.show_cursor()?;
+    poll_handle.abort();
+
+    res
+}
+
+async fn run_tui(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    state: Arc<Mutex<AppState>>,
+) -> Result<()> {
+    let tick_rate = Duration::from_secs(1);
+
+    loop {
+        terminal.draw(|frame| {
+            let s = state.lock().ok();
+            let app_state = s.as_deref().cloned().unwrap_or(AppState {
+                models: Vec::new(),
+                session_prompt_total: 0,
+                session_completion_total: 0,
+                errors: vec!["Loading...".to_string()],
+                last_update: Instant::now(),
+                polls_completed: 0,
+                app_started: Instant::now(),
+            });
+            render(frame, &app_state);
+        })?;
+
+        if event::poll(tick_rate)? {
+            if let TermEvent::Key(key) = event::read()? {
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
