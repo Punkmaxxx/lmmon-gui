@@ -8,14 +8,19 @@
 
 ## Features
 
-- **Terminal UI** (ratatui + crossterm): header with proxy status, backend count, running totals and clock; one card per model; footer with key hints and a live error panel.
+- **Terminal UI** (ratatui + crossterm) — macOS-inspired design with iOS color palette, rounded borders, Unicode glyphs, and live sparklines
+  - Header: proxy status, backend count, running totals (▼ prompt / ▲ completion), clock, uptime
+  - Per-model cards: name, status (● SERVING / ○ resident / ✖ UNREACHABLE), pid, port, last activity
+  - **Context gauge** — progress bar showing context usage per backend
+  - **Token-rate sparkline** — 24-sample history of tokens/sec plotted inline
+  - Footer with key hints and live error panel
 - **Automatic backend discovery**
-  - parses `ps aux` for `llama-server --model … --port … --api-key …` processes (llama.cpp-style servers), and
+  - parses `ps aux` for `llama-server --model … --port … --api-key «redacted-secret» processes (llama.cpp-style servers), and
   - falls back to `GET /v1/models` on the upstream server (`http://127.0.0.1:1234`) so models managed by **LM Studio** are listed even when no `llama-server` process is visible.
 - **Slot polling**: for real `llama-server` backends it polls `/slots` every 2 seconds to show busy/idle state and context size.
 - **Transparent proxy**: listens on `127.0.0.1:1235` and forwards all traffic to `127.0.0.1:1234`. Point any OpenAI-compatible client at the proxy and it keeps working unchanged.
 - **Accurate token accounting**: reads `usage` from JSON responses and SSE streams (it adds `stream_options.include_usage` to streaming completion requests), and falls back to character-based estimates when a server reports no usage.
-- **Per-model metrics**: requests, prompt tokens (⬇), completion tokens (⬆), tokens/sec, TTFT (time to first token), in-flight requests, last activity.
+- **Per-model metrics**: requests, prompt tokens (▼), completion tokens (▲), tokens/sec, TTFT (time to first token), in-flight requests, last activity.
 - **Overall totals** across all models since the app started, shown in the header.
 - **No configuration required** for the common case: LM Studio on `:1234`, proxy on `:1235`.
 
@@ -61,15 +66,32 @@ named in each request.
 
 ## UI guide
 
+### Header
+
 | Element | Meaning |
-|---|---|
-| `lmmon proxy :1235 ok` | Proxy is listening (red `DOWN` if the port could not be bound) |
-| `N backends` | Number of discovered backends/models |
-| `⬇ / ⬆ / req / live` | Total prompt tokens, completion tokens, requests, in-flight requests |
+|---------|---------|
+| `◉ N backends` | Number of discovered backends/models |
+| `▼ N` | Total prompt tokens |
+| `▲ N` | Total completion tokens |
+| `⇄ N` | Total requests |
+| `● N` | In-flight requests (green when active) |
+| `⏱ uptime` | How long the proxy has been running |
+| `polls:N` | Poll cycles since start |
+
+### Model card
+
+| Element | Meaning |
+|---------|---------|
 | `● SERVING` | Backend is processing a request right now |
 | `○ resident` | Backend is available but idle |
 | `✖ UNREACHABLE` | Backend was discovered but its API did not answer |
-| Card fields | pid, port, ctx, last activity, requests, tokens, tokens/s, TTFT, live requests |
+| Context gauge | Progress bar showing `ctx / 64K` |
+| Sparkline | 24-sample token-rate history (t/s →) |
+| pid / port | Backend process ID and port |
+| ⇄ N | Requests served |
+| ▼N / ▲N | Prompt / completion tokens |
+| ttft:N | Average time to first token (ms) |
+| ● N | In-flight requests |
 
 Two polls of the same data source can show a transient warning in the error
 panel (for example, LM Studio's internally spawned `llama-server` answers
@@ -87,7 +109,7 @@ client ──▶ lmmon proxy :1235 ──▶ LM Studio / llama-server :1234
 - **Discovery** (`discover_backends`): `ps aux` scan → `Backend { port, name, pid, key, from_upstream }`, merged with the upstream model list (`GET /v1/models`), de-duplicated by model name.
 - **Slot polling** (`poll_slots`): `GET http://127.0.0.1:<port>/slots` for non-upstream backends only.
 - **Proxy** (`proxy`): axum fallback handler on the configured port; streams responses through while a `ReqGuard` records usage, TTFT and generated characters, committing them exactly once when the request ends.
-- **Rendering** (`render`, `render_card`): ratatui frame built from a global `AppState` snapshot updated by the poller task.
+- **Rendering** (`render`, `render_header`, `render_card`, `render_footer`): ratatui frame built from a global `AppState` snapshot updated by the poller task. macOS-inspired design with `Gauge` and `Sparkline` widgets.
 
 ## Project layout
 

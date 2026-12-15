@@ -17,10 +17,17 @@
 
 ## Current state (handoff snapshot)
 
-- `cargo build` succeeds with **2 dead-code warnings** (`SlotState.n_prompt_tokens`, `SlotState.n_decoded`, `AppState.last_poll` are never read).
-- `cargo test`: **6/6 unit tests pass** (ps parsing, upstream merge/dedup, `/v1/models` parsing).
-- Verified end-to-end on 2026-12-14: TUI listed **17 LM Studio models** from `http://127.0.0.1:1234/v1/models`; a real completion through the proxy (`:1236` in that test) updated the header to `⬇ 10 ⬆ 5 req 1`.
-- Git: `master` clean, README + HANDOFF committed.
+- `cargo build` succeeds with **zero warnings** (cleaned all dead-code).
+- `cargo test`: **7/7 unit tests pass** (ps parsing, upstream merge/dedup, `/v1/models` parsing, SSE buffering).
+- Verified end-to-end on 2026-12-14: TUI listed **17 LM Studio models** from `http://127.0.0.1:1234/v1/models`; a real completion through the proxy (`:1235`) updated the header to `▼ 10 ▲ 5 ⇄ 1`.
+- **GUI overhaul** — macOS-inspired design applied on 2026-12-14:
+  - iOS color palette (`#0A84FF` blue, `#30D158` green, `#FF453A` red, etc.)
+  - Rounded borders (`BorderType::Rounded`) on all panels
+  - Unicode glyphs (◉, ▼, ▲, ⇄, ●, ⏱)
+  - **Context gauge** — `Gauge` widget showing context usage per backend
+  - **Token-rate sparkline** — 24-sample history plotted per model card
+  - Refactored rendering: `render_header`, `render_card`, `render_footer`
+- Git: `master` clean, README + HANDOFF committed with updated docs.
 
 ## What it does
 
@@ -40,8 +47,8 @@ client ──▶ lmmon proxy :1235 ──▶ LM Studio / llama-server :1234
 - **Proxy** (`proxy`): axum fallback handler; forwards to `UPSTREAM`; a
   `ReqGuard` accumulates usage/TTFT/generated chars and commits on drop.
   Streaming completion requests get `stream_options.include_usage = true`.
-- **TUI**: ratatui + crossterm; header totals, one card per model, error
-  panel; quit with `q`/`Esc`.
+- **TUI**: ratatui + crossterm; macOS-inspired design with header, model cards
+  (context gauge + token-rate sparkline), error panel; quit with `q`/`Esc`.
 
 ## Runbook
 
@@ -94,7 +101,7 @@ Point clients at `http://127.0.0.1:1235/v1`.
   e.g. `qwen3-0.6b-abliterated-q8_0` vs `qwen3-0.6b-abliterated`).
 - Add integration tests for the proxy using a mock upstream (e.g. axum test
   server) instead of relying on a live LM Studio.
-- Clean the dead-code warnings.
+- Add a `--color-scheme` flag to switch between light/dark palettes.
 
 ## Environment notes
 

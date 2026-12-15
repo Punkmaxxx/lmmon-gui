@@ -18,9 +18,11 @@ use futures_util::StreamExt;
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{
+        block::Title, Block, BorderType, Borders, Gauge, Paragraph, Sparkline, Wrap,
+    },
     Frame, Terminal,
 };
 use reqwest::Client;
@@ -37,6 +39,22 @@ const UPSTREAM: &str = "http://127.0.0.1:1234";
 const UPSTREAM_PORT: u16 = 1234;
 const DEFAULT_PROXY_PORT: u16 = 1235;
 const MAX_BODY: usize = 32 * 1024 * 1024;
+const RATE_HISTORY_LEN: usize = 24;
+
+// ── Mac-inspired palette ─────────────────────────────────────────────
+
+mod palette {
+    use ratatui::style::Color;
+    pub const ACCENT: Color = Color::Rgb(10, 132, 255);    // iOS blue
+    pub const GREEN: Color = Color::Rgb(48, 209, 88);       // iOS green
+    pub const RED: Color = Color::Rgb(255, 69, 58);         // iOS red
+    pub const ORANGE: Color = Color::Rgb(255, 159, 10);     // iOS orange
+    pub const YELLOW: Color = Color::Rgb(255, 214, 10);     // iOS yellow
+    pub const TEXT: Color = Color::Rgb(242, 242, 247);      // light text
+    pub const MUTED: Color = Color::Rgb(142, 142, 147);     // secondary label
+    pub const SUBTLE: Color = Color::Rgb(72, 72, 74);       // separator
+    pub const LABEL: Color = Color::Rgb(199, 199, 204);     // secondary text
+}
 
 // ── Data structures ──────────────────────────────────────────────────
 
@@ -64,6 +82,10 @@ struct Stats {
     errors: u64,
     #[serde(skip)]
     first_seen: Option<Instant>,
+    #[serde(skip)]
+    rate_history: [u64; RATE_HISTORY_LEN],
+    #[serde(skip)]
+    rate_idx: usize,
 }
 
 struct Shared {
@@ -173,18 +195,23 @@ impl Drop for ReqGuard {
         self.shared.with_stats(&self.model, |s| {
             s.inflight = s.inflight.saturating_sub(1);
             match usage {
-                Some((p, c)) => {
-                    s.prompt_tokens += p;
-                    s.completion_tokens += c;
-                    s.last_tps = c as f64 / elapsed;
+                Some((pt, ct)) => {
+                    s.prompt_tokens += pt;
+                    s.completion_tokens += ct;
+                    s.last_tps = ct as f64 / elapsed;
                 }
                 None => {
                     s.prompt_tokens += self.prompt_estimate;
-                    s.completion_tokens += est / 4;
+                    let ct = est / 4;
+                    s.completion_tokens += ct;
                     s.estimated = true;
                     s.last_tps = (est as f64 / 4.0) / elapsed;
                 }
             }
+            // Record rate history (tokens/sec as u64)
+            let tps = (s.last_tps * 10.0) as u64;
+            s.rate_history[s.rate_idx % RATE_HISTORY_LEN] = tps;
+            s.rate_idx = (s.rate_idx + 1) % RATE_HISTORY_LEN;
             if let Some(t) = ttft {
                 s.ttft_ms_sum += t;
                 s.ttft_samples += 1;
@@ -555,7 +582,7 @@ struct AppState {
     started: Instant,
 }
 
-// ── TUI ──────────────────────────────────────────────────────────────
+// ── TUI (Mac-inspired design) ────────────────────────────────────────
 
 fn fmt_count(n: u64) -> String {
     match n {
@@ -569,143 +596,283 @@ fn fmt_count(n: u64) -> String {
 fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s > 86400 {
-        format!("{}d{}h", s / 86400, (s % 86400) / 3600)
+        format!("{}d {}h", s / 86400, (s % 86400) / 3600)
     } else if s > 3600 {
-        format!("{}h{}m", s / 3600, (s % 3600) / 60)
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
     } else if s > 60 {
-        format!("{}m{}s", s / 60, s % 60)
+        format!("{}m {}s", s / 60, s % 60)
     } else {
         format!("{s}s")
     }
 }
 
-fn render(frame: &mut Frame, st: &AppState) {
-    let area = frame.area();
-    let has_errors = !st.errors.is_empty();
+fn render_header(frame: &mut Frame, area: Rect, st: &AppState) {
+    let title = format!(
+        " lmmon  ·  proxy :{} {} ",
+        st.proxy_port,
+        if st.proxy_up { "ok" } else { "DOWN" }
+    );
+    let title_color = if st.proxy_up {
+        palette::GREEN
+    } else {
+        palette::RED
+    };
 
-    let header = Line::from(vec![
+    // Stats row
+    let uptime = fmt_duration(st.started.elapsed());
+    let now = Local::now().format("%H:%M:%S").to_string();
+    let stats_line = Line::from(vec![
         Span::styled(
-            " lmmon ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            format!("◉ {} backends", st.models.len()),
+            Style::default().fg(palette::TEXT),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("▼ {}  ", fmt_count(st.totals.prompt)),
+            Style::default().fg(palette::YELLOW),
         ),
         Span::styled(
-            if st.proxy_up {
-                format!("proxy :{} ok ", st.proxy_port)
-            } else {
-                format!("proxy :{} DOWN ", st.proxy_port)
-            },
-            Style::default().fg(if st.proxy_up {
-                Color::Green
-            } else {
-                Color::Red
-            }),
-        ),
-        Span::raw("│ "),
-        Span::styled(
-            format!("{} backends ", st.models.len()),
-            Style::default().fg(Color::White),
-        ),
-        Span::raw("│ "),
-        Span::styled(
-            format!("⬇ {} ", fmt_count(st.totals.prompt)),
-            Style::default().fg(Color::Yellow),
+            format!("▲ {}  ", fmt_count(st.totals.completion)),
+            Style::default().fg(palette::ACCENT),
         ),
         Span::styled(
-            format!("⬆ {} ", fmt_count(st.totals.completion)),
-            Style::default().fg(Color::Magenta),
+            format!("⇄ {}  ", st.totals.requests),
+            Style::default().fg(palette::LABEL),
         ),
         Span::styled(
-            format!("req {} ", st.totals.requests),
-            Style::default().fg(Color::White),
-        ),
-        Span::styled(
-            format!("live {} ", st.totals.inflight),
+            format!(
+                "● {}",
+                st.totals.inflight
+            ),
             Style::default().fg(if st.totals.inflight > 0 {
-                Color::Green
+                palette::GREEN
             } else {
-                Color::DarkGray
+                palette::MUTED
             }),
         ),
-        Span::raw("│ "),
+        Span::raw("  "),
         Span::styled(
-            fmt_duration(st.started.elapsed()),
-            Style::default().fg(Color::DarkGray),
+            format!("⏱ {}", uptime),
+            Style::default().fg(palette::MUTED),
         ),
+        Span::raw("  "),
+        Span::styled(now, Style::default().fg(palette::MUTED)),
+    ]);
+
+    let block = Block::default()
+        .title(Title::from(
+            Line::from(vec![
+                Span::styled(" ", Style::default().fg(palette::ACCENT)),
+                Span::styled(&title, Style::default().fg(title_color).bold()),
+                Span::styled(
+                    format!("  polls:{}", st.polls),
+                    Style::default().fg(palette::MUTED),
+                ),
+            ])
+            .alignment(Alignment::Left),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette::SUBTLE));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Render stats inside
+    frame.render_widget(
+        Paragraph::new(stats_line).alignment(Alignment::Center),
+        inner,
+    );
+}
+
+fn render_card(frame: &mut Frame, area: Rect, m: &ModelView) {
+    let active = m.busy || m.stats.inflight > 0;
+    let (border_color, dot, status_text) = if active {
+        (palette::GREEN, "●", "SERVING")
+    } else if m.stale {
+        (palette::RED, "✖", "UNREACHABLE")
+    } else {
+        (palette::MUTED, "○", "resident")
+    };
+
+    let block = Block::default()
+        .title(Title::from(
+            Line::from(vec![
+                Span::styled(
+                    &m.name,
+                    Style::default().fg(palette::TEXT).bold(),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("{} {}", dot, status_text),
+                    Style::default().fg(border_color),
+                ),
+            ])
+            .alignment(Alignment::Left),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // ── Card body ──
+    let ago = m
+        .stats
+        .last_request
+        .map(|t| format!("{} ago", fmt_duration(t.elapsed())))
+        .unwrap_or_else(|| "—".into());
+
+    let ttft = if m.stats.ttft_samples > 0 {
+        format!("{}ms", m.stats.ttft_ms_sum / m.stats.ttft_samples)
+    } else {
+        "—".into()
+    };
+
+    let rate = m
+        .stats
+        .first_seen
+        .filter(|_| m.stats.completion_tokens > 0)
+        .map(|f| m.stats.completion_tokens as f64 / f.elapsed().as_secs_f64().max(1.0))
+        .unwrap_or(0.0);
+
+    // Row 1: meta info
+    let meta_line = Line::from(vec![
         Span::styled(
-            format!(" polls:{} ", st.polls),
-            Style::default().fg(Color::DarkGray),
+            format!("pid:{}", m.pid),
+            Style::default().fg(palette::MUTED),
         ),
+        Span::raw("  "),
         Span::styled(
-            Local::now().format("%H:%M:%S").to_string(),
-            Style::default().fg(Color::DarkGray),
+            format!("port:{}", m.port),
+            Style::default().fg(palette::MUTED),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("last:{ago}"),
+            Style::default().fg(palette::MUTED),
         ),
     ]);
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(if has_errors { 5 } else { 3 }),
-        ])
-        .split(area);
+    // Row 2: metrics
+    let metric_line = Line::from(vec![
+        Span::styled(
+            format!("⇄ {}", m.stats.requests),
+            Style::default().fg(palette::LABEL),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("▼{}", fmt_count(m.stats.prompt_tokens)),
+            Style::default().fg(palette::YELLOW),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("▲{}", fmt_count(m.stats.completion_tokens)),
+            Style::default().fg(palette::ACCENT),
+        ),
+        Span::styled(
+            if m.stats.estimated { " (est)" } else { "" },
+            Style::default().fg(palette::MUTED),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("{:.1} t/s", rate),
+            Style::default().fg(palette::GREEN),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("ttft:{ttft}"),
+            Style::default().fg(palette::ORANGE),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("● {}", m.stats.inflight),
+            Style::default().fg(if m.stats.inflight > 0 {
+                palette::GREEN
+            } else {
+                palette::MUTED
+            }),
+        ),
+    ]);
 
-    frame.render_widget(
-        Paragraph::new(header)
+    // Render rows
+    let mut y = inner.y;
+    frame.render_widget(Paragraph::new(meta_line), Rect::new(inner.x, y, inner.width, 1));
+    y += 1;
+    frame.render_widget(Paragraph::new(metric_line), Rect::new(inner.x, y, inner.width, 1));
+    y += 1;
+
+    // Gauge for context usage
+    if m.ctx > 0 {
+        let gauge = Gauge::default()
             .block(
                 Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
+                    .borders(Borders::NONE)
+                    .title(Line::from(vec![
+                        Span::styled(" ctx", Style::default().fg(palette::MUTED)),
+                    ]))
+                    .title_alignment(Alignment::Left),
             )
-            .alignment(Alignment::Left),
-        chunks[0],
-    );
-
-    let body = chunks[1];
-    if st.models.is_empty() {
-        let msg = if st.polls == 0 {
-            " scanning for llama-server backends "
-        } else {
-            " no backends — load a model in LM Studio "
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                msg,
-                Style::default().fg(Color::White),
-            )))
-            .block(Block::default().borders(Borders::ALL))
-            .alignment(Alignment::Center),
-            body,
-        );
-    } else {
-        let mut y = body.y;
-        for m in &st.models {
-            let h: u16 = 6 + m.slots.len().min(4) as u16;
-            if y + h > body.y + body.height {
-                break;
-            }
-            render_card(frame, Rect::new(body.x, y, body.width, h), m);
-            y += h + 1;
-        }
+            .gauge_style(
+                Style::default()
+                    .fg(if active { palette::GREEN } else { palette::ACCENT })
+                    .bg(Color::Rgb(40, 40, 40)),
+            )
+            .percent((m.ctx.min(65536) as f64 / 65536.0 * 100.0) as u16)
+            .label(format!(
+                "{} / 64K",
+                fmt_count(m.ctx.max(0) as u64)
+            ));
+        frame.render_widget(gauge, Rect::new(inner.x, y, inner.width, 1));
+        y += 1;
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!(
-                " [q] quit │ point Hermes at http://127.0.0.1:{}/v1 │ ⬇prompt ⬆completion",
-                st.proxy_port
+    // Sparkline for token rate history
+    let has_history = m.stats.rate_history.iter().any(|&v| v > 0);
+    if has_history {
+        let data: Vec<u64> = m.stats.rate_history.iter().copied().collect();
+        let spark = Sparkline::default()
+            .block(
+                Block::default()
+                    .title(Line::from(vec![
+                        Span::styled(" t/s →", Style::default().fg(palette::MUTED)),
+                    ]))
+                    .title_alignment(Alignment::Left)
+                    .borders(Borders::NONE),
+            )
+            .style(Style::default().fg(palette::ACCENT))
+            .data(&data)
+            .max(data.iter().max().copied().unwrap_or(1).max(1));
+        frame.render_widget(spark, Rect::new(inner.x, y, inner.width, 2));
+        y += 2;
+    }
+
+    // Slots
+    for slot in m.slots.iter().take(4) {
+        let slot_dot = if slot.is_processing { "●" } else { "○" };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" #{:<2}", slot.id),
+                Style::default().fg(if slot.is_processing {
+                    palette::GREEN
+                } else {
+                    palette::MUTED
+                }),
             ),
-            Style::default().fg(Color::DarkGray),
-        )))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
-        ),
-        chunks[2],
-    );
+            Span::styled(slot_dot, Style::default().fg(palette::MUTED)),
+            Span::styled(
+                format!(" ctx:{}", fmt_count(slot.n_ctx.max(0) as u64)),
+                Style::default().fg(palette::MUTED),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1));
+        y += 1;
+    }
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, st: &AppState) {
+    let has_errors = !st.errors.is_empty();
 
     if has_errors {
         let lines: Vec<Line> = st
@@ -716,148 +883,115 @@ fn render(frame: &mut Frame, st: &AppState) {
             .map(|e| {
                 Line::from(Span::styled(
                     format!(" ⚠ {e}"),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(palette::ORANGE),
                 ))
             })
             .collect();
+
+        let block = Block::default()
+            .title(Title::from(
+                Line::from(vec![
+                    Span::styled("⚠ Errors", Style::default().fg(palette::ORANGE).bold()),
+                ])
+                .alignment(Alignment::Left),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette::ORANGE));
+
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new(lines)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow)),
-                )
-                .wrap(Wrap { trim: false }),
-            chunks[2],
+            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            inner,
         );
+    } else {
+        let block = Block::default()
+            .title(Title::from(
+                Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " [q]uit  ·  proxy http://127.0.0.1:{}/v1  ·  ▼prompt  ▲completion",
+                            st.proxy_port
+                        ),
+                        Style::default().fg(palette::MUTED),
+                    ),
+                ])
+                .alignment(Alignment::Left),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette::SUBTLE));
+
+        frame.render_widget(block, area);
     }
 }
 
-fn render_card(frame: &mut Frame, area: Rect, m: &ModelView) {
-    let active = m.busy || m.stats.inflight > 0;
-    let color = if active {
-        Color::Green
-    } else if m.stale {
-        Color::Red
+fn render(frame: &mut Frame, st: &AppState) {
+    let area = frame.area();
+    let has_errors = !st.errors.is_empty();
+
+    let constraints = if has_errors {
+        vec![
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(4),
+        ]
     } else {
-        Color::DarkGray
+        vec![
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(3),
+        ]
     };
-    let status = if active {
-        "● SERVING"
-    } else if m.stale {
-        "✖ UNREACHABLE"
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    // Header
+    render_header(frame, chunks[0], st);
+
+    // Body — model cards
+    let body = chunks[1];
+    if st.models.is_empty() {
+        let msg = if st.polls == 0 {
+            " Scanning for backends… "
+        } else {
+            " No backends found — load a model in LM Studio "
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette::SUBTLE));
+        let inner = block.inner(body);
+        frame.render_widget(block, body);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(palette::MUTED),
+            )))
+            .alignment(Alignment::Center),
+            inner,
+        );
     } else {
-        "○ resident"
-    };
-
-    let block = Block::default()
-        .title(Line::from(vec![
-            Span::styled(
-                &m.name,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(status, Style::default().fg(color)),
-        ]))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(color));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let ago = m
-        .stats
-        .last_request
-        .map(|t| format!("{} ago", fmt_duration(t.elapsed())))
-        .unwrap_or_else(|| "never".into());
-    let ttft = if m.stats.ttft_samples > 0 {
-        format!("{}ms", m.stats.ttft_ms_sum / m.stats.ttft_samples)
-    } else {
-        "—".into()
-    };
-    let rate = m
-        .stats
-        .first_seen
-        .filter(|_| m.stats.completion_tokens > 0)
-        .map(|f| m.stats.completion_tokens as f64 / f.elapsed().as_secs_f64().max(1.0))
-        .unwrap_or(0.0);
-
-    let rows = vec![
-        Line::from(vec![
-            Span::raw(format!(" pid:{} ", m.pid)),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(" port:{} ", m.port)),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(" ctx:{} ", fmt_count(m.ctx.max(0) as u64))),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(" last:{ago}")),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!(" req:{} ", m.stats.requests),
-                Style::default().fg(Color::White),
-            ),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!(" ⬇{} ", fmt_count(m.stats.prompt_tokens)),
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::styled(
-                format!("⬆{} ", fmt_count(m.stats.completion_tokens)),
-                Style::default().fg(Color::Magenta),
-            ),
-            Span::styled(
-                if m.stats.estimated { "(est) " } else { "" },
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!(" {:.1} t/s ", rate),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!(" ttft:{ttft} "),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!(" live:{} ", m.stats.inflight),
-                Style::default().fg(if m.stats.inflight > 0 {
-                    Color::Green
-                } else {
-                    Color::DarkGray
-                }),
-            ),
-        ]),
-    ];
-    frame.render_widget(
-        Paragraph::new(rows),
-        Rect::new(inner.x, inner.y, inner.width, 2),
-    );
-
-    let mut y = inner.y + 2;
-    for slot in m.slots.iter().take(4) {
-        let dot = if slot.is_processing { "●" } else { "○" };
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" #{:<2}", slot.id),
-                Style::default().fg(if slot.is_processing {
-                    Color::Green
-                } else {
-                    Color::DarkGray
-                }),
-            ),
-            Span::styled(dot, Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!(" ctx:{}", fmt_count(slot.n_ctx.max(0) as u64)),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1));
-        y += 1;
+        let mut y = body.y;
+        for m in &st.models {
+            let slots_h = m.slots.len().min(4) as u16;
+            let spark_h = if m.stats.rate_history.iter().any(|&v| v > 0) { 2 } else { 0 };
+            let ctx_h = if m.ctx > 0 { 1 } else { 0 };
+            let h: u16 = 4 + slots_h + spark_h + ctx_h;
+            if y + h > body.y + body.height {
+                break;
+            }
+            render_card(frame, Rect::new(body.x, y, body.width, h), m);
+            y += h + 1;
+        }
     }
+
+    // Footer / errors
+    render_footer(frame, chunks[2], st);
 }
 
 // ── Poller ───────────────────────────────────────────────────────────
