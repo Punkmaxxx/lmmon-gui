@@ -26,11 +26,19 @@ fn main() {
         let port = extract_flag(line, "--port");
         let model_path = extract_flag(line, "--model");
         let api_key = extract_flag(line, "--api-key");
-        let pid = line.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+        let pid = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok());
 
-        println!("LINE {}: pid={:?} port={:?} model={:?} key={:?}",
-            count, pid, port, model_path,
-            api_key.map(|k| format!("{}...", &k[..8.min(k.len())])));
+        println!(
+            "LINE {}: pid={:?} port={:?} model={:?} key={:?}",
+            count,
+            pid,
+            port,
+            model_path,
+            api_key.map(|k| format!("{}...", &k[..8.min(k.len())]))
+        );
     }
 
     if count == 0 {

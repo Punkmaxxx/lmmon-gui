@@ -25,21 +25,32 @@ fn main() {
         let port = extract_flag(line, "port");
         let model_path = extract_flag(line, "model");
         let api_key = extract_flag(line, "api-key");
-        let pid = line.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+        let pid = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok());
 
         if let (Some(port), Some(model_path), Some(pid)) = (port, model_path, pid) {
             let name = std::path::Path::new(model_path)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("unknown");
-            let key_preview = api_key.map(|k| {
-                let k8: String = k.chars().take(8).collect();
-                format!("{}...", k8)
-            }).unwrap_or_else(|| "NONE".to_string());
+            let key_preview = api_key
+                .map(|k| {
+                    let k8: String = k.chars().take(8).collect();
+                    format!("{}...", k8)
+                })
+                .unwrap_or_else(|| "NONE".to_string());
 
-            println!("FOUND: pid={} port={} model='{}' key={}", pid, port, name, key_preview);
+            println!(
+                "FOUND: pid={} port={} model='{}' key={}",
+                pid, port, name, key_preview
+            );
         } else {
-            println!("INCOMPLETE: pid={:?} port={:?} model={:?} key={:?}", pid, port, model_path, api_key);
+            println!(
+                "INCOMPLETE: pid={:?} port={:?} model={:?} key={:?}",
+                pid, port, model_path, api_key
+            );
         }
     }
 

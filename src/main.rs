@@ -5,8 +5,7 @@ use axum::{
     http::{header, Method, StatusCode},
     response::Response,
     routing::get,
-    Json,
-    Router,
+    Json, Router,
 };
 use bytes::Bytes;
 use chrono::Local;
@@ -125,7 +124,12 @@ struct ReqGuard {
 }
 
 impl ReqGuard {
-    fn new(shared: Arc<Shared>, model: String, prompt_estimate: u64, started: Instant) -> Arc<Self> {
+    fn new(
+        shared: Arc<Shared>,
+        model: String,
+        prompt_estimate: u64,
+        started: Instant,
+    ) -> Arc<Self> {
         shared.with_stats(&model, |s| {
             s.requests += 1;
             s.inflight += 1;
@@ -236,21 +240,33 @@ fn record(v: &Value, guard: &ReqGuard) {
     }
 }
 
-fn scan(buf: &mut Vec<u8>, chunk: &[u8], guard: &ReqGuard) {
-    guard.first_chunk();
-    buf.extend_from_slice(chunk);
+/// Split `buf` into complete newline-terminated lines, removing them from
+/// `buf`. A trailing partial line (no newline yet) stays buffered so a
+/// multi-chunk SSE event is reassembled. Each line is returned exactly once;
+/// a size cap prevents unbounded growth on a newline-less stream.
+fn take_complete_lines(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let bytes: Vec<u8> = buf.drain(..=pos).collect();
+        lines.push(String::from_utf8_lossy(&bytes).into_owned());
+    }
     if buf.len() > 8192 {
         let cut = buf.len() - 8192;
         buf.drain(..cut);
     }
-    let text = String::from_utf8_lossy(buf).to_string();
-    for line in text.lines() {
-        let payload = line.strip_prefix("data: ").unwrap_or(line).trim();
-        if !payload.starts_with('{') {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            record(&v, guard);
+    lines
+}
+
+fn scan(buf: &mut Vec<u8>, chunk: &[u8], guard: &ReqGuard) {
+    guard.first_chunk();
+    buf.extend_from_slice(chunk);
+    for line in take_complete_lines(buf) {
+        let trimmed = line.trim();
+        let payload = trimmed.strip_prefix("data:").unwrap_or(trimmed).trim();
+        if payload.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                record(&v, guard);
+            }
         }
     }
 }
@@ -458,9 +474,10 @@ fn merge_backends(ps: Vec<Backend>, upstream: Vec<String>) -> Vec<Backend> {
 }
 
 async fn discover_backends(client: &Client) -> Result<Vec<Backend>> {
-    let output = std::process::Command::new("ps")
+    let output = tokio::process::Command::new("ps")
         .args(["aux"])
         .output()
+        .await
         .context("Failed to run ps aux")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let ps = parse_ps_output(&stdout);
@@ -569,7 +586,9 @@ fn render(frame: &mut Frame, st: &AppState) {
     let header = Line::from(vec![
         Span::styled(
             " lmmon ",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             if st.proxy_up {
@@ -577,7 +596,11 @@ fn render(frame: &mut Frame, st: &AppState) {
             } else {
                 format!("proxy :{} DOWN ", st.proxy_port)
             },
-            Style::default().fg(if st.proxy_up { Color::Green } else { Color::Red }),
+            Style::default().fg(if st.proxy_up {
+                Color::Green
+            } else {
+                Color::Red
+            }),
         ),
         Span::raw("│ "),
         Span::styled(
@@ -690,7 +713,12 @@ fn render(frame: &mut Frame, st: &AppState) {
             .iter()
             .rev()
             .take(2)
-            .map(|e| Line::from(Span::styled(format!(" ⚠ {e}"), Style::default().fg(Color::Yellow))))
+            .map(|e| {
+                Line::from(Span::styled(
+                    format!(" ⚠ {e}"),
+                    Style::default().fg(Color::Yellow),
+                ))
+            })
             .collect();
         frame.render_widget(
             Paragraph::new(lines)
@@ -726,7 +754,9 @@ fn render_card(frame: &mut Frame, area: Rect, m: &ModelView) {
         .title(Line::from(vec![
             Span::styled(
                 &m.name,
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             Span::styled(status, Style::default().fg(color)),
@@ -778,11 +808,7 @@ fn render_card(frame: &mut Frame, area: Rect, m: &ModelView) {
                 Style::default().fg(Color::Magenta),
             ),
             Span::styled(
-                if m.stats.estimated {
-                    "(est) "
-                } else {
-                    ""
-                },
+                if m.stats.estimated { "(est) " } else { "" },
                 Style::default().fg(Color::DarkGray),
             ),
             Span::styled("│", Style::default().fg(Color::DarkGray)),
@@ -806,7 +832,10 @@ fn render_card(frame: &mut Frame, area: Rect, m: &ModelView) {
             ),
         ]),
     ];
-    frame.render_widget(Paragraph::new(rows), Rect::new(inner.x, inner.y, inner.width, 2));
+    frame.render_widget(
+        Paragraph::new(rows),
+        Rect::new(inner.x, inner.y, inner.width, 2),
+    );
 
     let mut y = inner.y + 2;
     for slot in m.slots.iter().take(4) {
@@ -912,25 +941,21 @@ async fn poller(shared: Arc<Shared>, client: Client) {
             acc
         });
 
-        {
-            let mut st = shared
-                .errors
-                .lock()
-                .unwrap();
-            st.retain(|_| true);
-        }
         POLLS.store(polls, Ordering::Relaxed);
         *VIEWS.lock().unwrap() = (views, totals);
     }
 }
 
 static POLLS: AtomicU64 = AtomicU64::new(0);
-static VIEWS: Mutex<(Vec<ModelView>, Totals)> = Mutex::new((Vec::new(), Totals {
-    prompt: 0,
-    completion: 0,
-    requests: 0,
-    inflight: 0,
-}));
+static VIEWS: Mutex<(Vec<ModelView>, Totals)> = Mutex::new((
+    Vec::new(),
+    Totals {
+        prompt: 0,
+        completion: 0,
+        requests: 0,
+        inflight: 0,
+    },
+));
 
 // ── Stats endpoint (for GUI) ─────────────────────────────────────────
 
@@ -1005,6 +1030,16 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+    {
+        eprintln!("lmmon: the interactive TUI needs a terminal (stdin/stdout is not a TTY).");
+        eprintln!(
+            "  Run it in a real terminal, or set LMMON_HEADLESS=1 to run the proxy without the UI."
+        );
+        std::process::exit(1);
+    }
+
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -1054,7 +1089,6 @@ async fn run_tui(
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1119,5 +1153,28 @@ mod tests {
         let v: ModelListResponse = serde_json::from_str(json).expect("valid model list");
         let ids: Vec<String> = v.data.into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn sse_lines_are_drained_once_and_partial_tail_retained() {
+        // First chunk: one complete event plus the start of another.
+        let mut buf = b"data: {\"a\":1}\ndata: {\"b\":".to_vec();
+        let lines = take_complete_lines(&mut buf);
+        assert_eq!(lines.len(), 1, "only the newline-terminated event is taken");
+        assert!(lines[0].contains("\"a\":1"));
+        let tail = String::from_utf8_lossy(&buf);
+        assert!(
+            tail.contains("\"b\":"),
+            "partial event stays buffered: {tail:?}"
+        );
+        assert!(!tail.contains('\n'), "partial tail has no complete line");
+
+        // Completing the partial event yields only that second line; the
+        // first must not be re-parsed from a retained tail.
+        buf.extend_from_slice(b"2}\n");
+        let lines = take_complete_lines(&mut buf);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("\"b\":2"));
+        assert!(buf.is_empty());
     }
 }
